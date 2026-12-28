@@ -1,0 +1,6 @@
+# These control krelbot and the container it works in, so its approval is not enough.
+/.github/ @krelinga
+/.devcontainer/ @krelinga
+/.devcontainer.json @krelinga
+/CODEOWNERS @krelinga
+/docs/CODEOWNERS @krelinga
