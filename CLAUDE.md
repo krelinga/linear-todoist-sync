@@ -66,3 +66,40 @@ The webhook doc (design phase, unbuilt) is organized the same way:
 - **Errors carry context, never bare messages.** Neither API names the subject of a failure — Linear answers a lookup for a deleted issue with `Entity not found: Issue - Could not find referenced Issue`, which identifies neither the issue nor the Todoist project whose description pointed at it, and a poll cycle walks many of both. So `src/errors.ts` provides `ContextualError` / `withContext` / `errorFields`: the client layer wraps every API call with its operation name and arguments, callers add whatever they know that the client cannot, and the layer that logs spreads `errorFields(err)` to get the whole chain as structured fields. Do not write `error: err instanceof Error ? err.message : String(err)` in a new log call — that is the pattern this replaced. `extractHttpStatus`/`httpRetryClassifier` in `src/retry.ts` walk the `cause` chain precisely so wrapping stays invisible to retry classification and to `getIssueRaw`'s "a 4xx means the issue is gone" check.
 - **A Linear status may not be on the response at all.** GraphQL answers `200 OK` and puts the failure in the body, so for a missing entity Linear reports `status: 200` with the real status at `extensions.statusCode` (verified live). `extractHttpStatus` reads the body ahead of the transport status for exactly that reason — without it, `getIssueRaw` could never recognize a purged issue, the lookup threw instead of returning null, and since discovery is all-or-nothing a single Todoist project pointing at a purged issue failed *every* poll cycle forever (#15). Anything new that branches on a Linear status must go through `extractHttpStatus` rather than reading `err.status`, and a test fake of a Linear failure should carry the real two-level shape — the fakes that only set `{ status: 4xx }` are what let this through.
 - The reconciler must never read, match, rename, archive, or otherwise act on a Todoist project unless its description starts with the exact `Linked Linear issue: ` marker (§6.2) — this is what scopes every write this service performs to projects it manages itself, as opposed to a user's other, unrelated Todoist projects (verified live: several poll cycles left unrelated projects, including a similarly-worded-but-non-matching description, byte-for-byte unchanged). This filtering happens once, at the client layer (`getMarkedProjects` in `src/clients/todoist.ts`) — nothing downstream should add its own separate marker check.
+
+## Getting a pull request reviewed
+
+<!-- krelbot instructions -->
+
+`krelbot` reviews pull requests in this repository, and nothing merges into the default branch without its approval. It reviews only when it is requested. A push does not start a review. Do not start a review agent of your own as well, unless the owner asks for one.
+
+krelbot does not replace the owner, who still reviews most pull requests and decides when to merge them.
+
+1. **Run the tests,** push, and open the pull request.
+2. **Request `krelbot` and wait.** Use this for the first review and for every later one. It usually takes 2 to 5 minutes, so run it in the background. It needs a current version of `gh`:
+
+   ```sh
+   pr=NUMBER
+   # A request does nothing while an earlier one is waiting, so remove that first.
+   gh api --silent -X DELETE "repos/{owner}/{repo}/pulls/$pr/requested_reviewers" -f 'reviewers[]=krelbot'
+   gh api --silent -X POST "repos/{owner}/{repo}/pulls/$pr/requested_reviewers" -f 'reviewers[]=krelbot'
+   gh event listen --resource "$(gh pr view $pr --json url --jq .url)" --event com.github.pull_request.review.submitted.v1 --timeout 20m
+   review=$(gh api "repos/{owner}/{repo}/pulls/$pr/reviews?per_page=100" --jq '[.[] | select(.user.login == "krelbot")] | last | .id')
+   gh api "repos/{owner}/{repo}/pulls/$pr/reviews/$review" --jq '.commit_id, .state, .body'
+   gh api "repos/{owner}/{repo}/pulls/$pr/comments?per_page=100" --jq ".[] | select(.pull_request_review_id == $review) | \"\(.path):\(.line) \(.body)\""
+   ```
+
+   If the review is not for your latest commit, it is an old one. Somebody else's review may have ended the wait, so listen again.
+
+3. **Act on the answer:**
+   - **`APPROVED`:** krelbot found nothing that has to change. It may still list minor problems. Fixing one means another push, which clears the approval, so request `krelbot` again afterwards. Then tell the owner that the pull request is ready. Do not merge it yourself unless the owner has said that you may.
+   - **`CHANGES_REQUESTED`:** fix each blocking problem, then go back to step 2. Krelbot does not read replies to its comments.
+   - **`COMMENTED`:** not a verdict. The review says why, and what to do. If the pull request targets another branch, there is nothing to fix: request `krelbot` again once it targets the default branch.
+   - **No new review after 20 minutes:** look at the "Krelbot review" run under the repository's Actions. A pull request with merge conflicts gets no review until they are resolved.
+4. **Stop and ask the owner** when:
+   - krelbot has reviewed five times without approving
+   - you are sure that a blocking problem is not one
+   - krelbot has approved, but GitHub still blocks the pull request because it needs a code owner's review
+   - krelbot could not review, twice in a row
+
+Do not merge without krelbot's approval, dismiss its reviews, or change the repository's rules to get around it.
