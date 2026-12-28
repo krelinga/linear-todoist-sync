@@ -175,6 +175,18 @@ describe('LinearClient', () => {
         const assertion = expect(client.getIssue('ENG-1')).rejects.toBeDefined();
         await vi.runAllTimersAsync();
         await assertion;
+        // Four retries follow five attempts, each naming the call it is about.
+        expect(logger.warn).toHaveBeenCalledTimes(4);
+        expect(logger.warn).toHaveBeenLastCalledWith(
+          'Linear API request failed; retrying',
+          expect.objectContaining({
+            operation: 'issue',
+            issueId: 'ENG-1',
+            httpStatus: 503,
+            attempt: 4,
+            maxAttempts: 5,
+          }),
+        );
       } finally {
         vi.useRealTimers();
       }

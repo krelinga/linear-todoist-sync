@@ -1,15 +1,16 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMetrics } from '../src/metrics.js';
 import type { LinearPort } from '../src/clients/linear.js';
 import type { TodoistPort } from '../src/clients/todoist.js';
 
 const runPollCycle = vi.fn().mockResolvedValue(undefined);
-const runDigestJob = vi.fn().mockResolvedValue(undefined);
+const runDigestJob = vi.fn().mockResolvedValue('success');
 
 vi.mock('../src/reconcile/poll.js', () => ({
   runPollCycle: (...args: unknown[]) => runPollCycle(...args),
 }));
-vi.mock('../src/digest/digest.js', () => ({
+vi.mock('../src/digest/digest.js', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   runDigestJob: (...args: unknown[]) => runDigestJob(...args),
 }));
 
@@ -34,7 +35,7 @@ describe('startScheduler', () => {
   afterEach(() => {
     vi.useRealTimers();
     runPollCycle.mockReset().mockResolvedValue(undefined);
-    runDigestJob.mockReset().mockResolvedValue(undefined);
+    runDigestJob.mockReset().mockResolvedValue('success');
   });
 
   it('runs an immediate poll on startup rather than waiting for the first interval', async () => {
@@ -190,6 +191,7 @@ describe('startScheduler', () => {
       order.push('digest-start');
       await Promise.resolve();
       order.push('digest-end');
+      return 'success';
     });
     const { linear, todoist, metrics } = fakePorts();
     const scheduler = startScheduler({
@@ -329,6 +331,82 @@ describe('startScheduler - colour config pass-through', () => {
     } finally {
       scheduler.stop();
       vi.useRealTimers();
+    }
+  });
+});
+
+describe('startScheduler - digest retry', () => {
+  const MINUTE = 60_000;
+
+  function startAt(now: string, digestTime: string) {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(now));
+    return startScheduler({
+      config: { pollIntervalSeconds: 100_000, digestTime, digestTimezone: 'UTC', colors: COLORS },
+      ...fakePorts(),
+    });
+  }
+
+  beforeEach(() => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    runDigestJob.mockReset().mockResolvedValue('success');
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('retries a failed digest after 10 minutes, then stops once it succeeds', async () => {
+    runDigestJob.mockResolvedValueOnce('failed');
+    const scheduler = startAt('2026-08-10T07:00:00.000Z', '07:00');
+    try {
+      await vi.advanceTimersByTimeAsync(9 * MINUTE);
+      expect(runDigestJob).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(2 * MINUTE);
+      expect(runDigestJob).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(5 * 60 * MINUTE);
+      expect(runDigestJob).toHaveBeenCalledTimes(2);
+    } finally {
+      scheduler.stop();
+    }
+  });
+
+  it('gives up after 12 retries, and starts afresh the next day', async () => {
+    runDigestJob.mockResolvedValue('failed');
+    const scheduler = startAt('2026-08-10T07:00:00.000Z', '07:00');
+    try {
+      await vi.advanceTimersByTimeAsync(23 * 60 * MINUTE);
+      expect(runDigestJob).toHaveBeenCalledTimes(13);
+      await vi.advanceTimersByTimeAsync(75 * MINUTE); // 07:15 the next day
+      expect(runDigestJob).toHaveBeenCalledTimes(15);
+      // Retries share one day's progress; the next day must not inherit it.
+      const progress = runDigestJob.mock.calls.map((call) => call[1]);
+      expect(new Set(progress.slice(0, 13)).size).toBe(1);
+      expect(progress[13]).not.toBe(progress[0]);
+    } finally {
+      scheduler.stop();
+    }
+  });
+
+  it('does not retry a run that would repeat a comment', async () => {
+    runDigestJob.mockResolvedValue('failed-unsafe-to-rerun');
+    const scheduler = startAt('2026-08-10T07:00:00.000Z', '07:00');
+    try {
+      await vi.advanceTimersByTimeAsync(5 * 60 * MINUTE);
+      expect(runDigestJob).toHaveBeenCalledTimes(1);
+    } finally {
+      scheduler.stop();
+    }
+  });
+
+  it('still retries when the digest time is close enough to midnight to cross it', async () => {
+    runDigestJob.mockResolvedValueOnce('failed');
+    const scheduler = startAt('2026-08-10T23:55:00.000Z', '23:55');
+    try {
+      await vi.advanceTimersByTimeAsync(11 * MINUTE);
+      expect(runDigestJob).toHaveBeenCalledTimes(2);
+    } finally {
+      scheduler.stop();
     }
   });
 });

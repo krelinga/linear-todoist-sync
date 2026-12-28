@@ -103,6 +103,8 @@ Every call to either API goes through the same retry wrapper, rather than each c
 - On an HTTP `429` or `5xx` response, retry with exponential backoff: start at 1s, double each attempt, cap at 60s, with a little jitter added so retries don't cluster. Give up after 5 attempts within a single poll cycle.
 - If the response includes a `Retry-After` header, that value is used verbatim instead of the computed backoff — the API's own guidance wins.
 - If retries are exhausted, the poll cycle is simply marked failed (`sync_poll_runs_total{result="error"}`, §8) and reconciliation resumes on the next cycle. No special recovery logic is needed here: because reconciliation is full-state-diff based (§5), a failed cycle just means "try again in a minute," not "figure out what was missed."
+- The digest needs its own answer, because its "next cycle" is a day away: a failed digest run is retried as a whole (§7).
+- Each retry logs a `warn` line with the attempt number and wait, so an exhausted request can be told apart from one that was never retried.
 - Backoff state isn't persisted across poll cycles — each cycle starts clean, so a bad patch of failures doesn't compound into an ever-growing wait.
 - `sync_api_requests_total{service, result="rate_limited"}` (§8) surfaces if either upstream is being hit harder than expected, without needing a dedicated alert for it.
 
@@ -258,6 +260,15 @@ Retention is the one real regression against the old endpoint, which reached bac
 This job only ever sees issues that are still `started`, so the completions between its last run and an issue leaving that state belong to §5.6's closing comment rather than to any digest.
 
 Because the watermark is read from Linear rather than a local table, a missed run (container down overnight) just picks up a bigger batch the next time it reads a stale `lastDigestAt` — nothing is silently dropped within the retention window, and there's no separate recovery behavior to reason about.
+
+**A failed run is retried every 10 minutes, up to 12 times (about two hours).** The per-request backoff (§4.3) gives up after roughly 15 seconds, and discovery is all-or-nothing, so a brief Linear 503 at digest time used to abandon the entire digest until the next day and leave its alert firing throughout. Retrying the whole job also covers failures the per-request policy does not, such as a dropped connection. The retry state is in memory only. A restart later the same day runs the digest immediately, with no memory of what the earlier runs attempted, so an issue whose comment was posted without its watermark advancing can get that comment again. A restart after midnight, with a retry still pending from a late-evening digest time, loses that retry and waits for the next scheduled digest.
+
+A retry skips two kinds of issue, tracked in memory for that day's digest only:
+
+- **Issues already digested.** Without this, one permanently failing project would make every healthy issue get a separate small comment each time a task was completed during the two hours.
+- **Issues where posting a comment was attempted but the digest did not finish**, either because the post failed or because the watermark was not advanced. A lost response or a `504` does not say whether Linear saved the comment, so posting again could repeat it on every retry. These wait for the next day's digest, and the run stays marked failed until then even if everything else succeeds.
+
+`sync_last_digest_result` is `0` between a failed run and a successful retry. An alert on it that should ignore failures the service recovers from by itself needs a `for:` longer than the two-hour retry window.
 
 A mapping with no watermark yet falls back to **7 days**. That bound used to be 89, sized to clear the old endpoint's 3-month span limit; with that endpoint gone the API no longer constrains it, so it is chosen for what makes a good first digest. Three months of history in a Linear comment is a wall of text about work whose context is long gone; a week is recognisable, and it happens to match the free plan's retention so the common case never exercises the 403 path.
 

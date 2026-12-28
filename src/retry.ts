@@ -3,11 +3,22 @@ export type RetryClassification =
 
 export type RetryClassifier = (error: unknown) => RetryClassification;
 
+/** What is about to be retried, handed to `onRetry` before the wait begins. */
+export type RetryAttempt = {
+  error: unknown;
+  /** The attempt that just failed, counting from 1. */
+  attempt: number;
+  maxAttempts: number;
+  waitMs: number;
+};
+
 export type RetryOptions = {
   classify: RetryClassifier;
   maxAttempts?: number;
   initialDelayMs?: number;
   maxDelayMs?: number;
+  /** Called for each failure that will be retried - never for the final one, which is thrown. */
+  onRetry?: (retry: RetryAttempt) => void;
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
 };
@@ -52,6 +63,7 @@ export async function withRetry<T>(fn: () => Promise<T>, options: RetryOptions):
         classification.retryAfterSeconds !== undefined
           ? classification.retryAfterSeconds * 1000
           : jitteredDelay(delayMs, maxDelayMs, random);
+      options.onRetry?.({ error: err, attempt, maxAttempts, waitMs });
       await sleep(waitMs);
       delayMs = Math.min(delayMs * 2, maxDelayMs);
     }
