@@ -9,7 +9,8 @@ const runDigestJob = vi.fn().mockResolvedValue('success');
 vi.mock('../src/reconcile/poll.js', () => ({
   runPollCycle: (...args: unknown[]) => runPollCycle(...args),
 }));
-vi.mock('../src/digest/digest.js', () => ({
+vi.mock('../src/digest/digest.js', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   runDigestJob: (...args: unknown[]) => runDigestJob(...args),
 }));
 
@@ -378,6 +379,10 @@ describe('startScheduler - digest retry', () => {
       expect(runDigestJob).toHaveBeenCalledTimes(13);
       await vi.advanceTimersByTimeAsync(75 * MINUTE); // 07:15 the next day
       expect(runDigestJob).toHaveBeenCalledTimes(15);
+      // Retries share one day's progress; the next day must not inherit it.
+      const progress = runDigestJob.mock.calls.map((call) => call[1]);
+      expect(new Set(progress.slice(0, 13)).size).toBe(1);
+      expect(progress[13]).not.toBe(progress[0]);
     } finally {
       scheduler.stop();
     }

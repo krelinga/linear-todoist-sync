@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { runDigestJob } from '../../src/digest/digest.js';
+import { newDigestProgress, runDigestJob } from '../../src/digest/digest.js';
 import { createMetrics } from '../../src/metrics.js';
 import { logger } from '../../src/logger.js';
 
@@ -241,6 +241,77 @@ describe('runDigestJob', () => {
     expect(await gaugeValue(metrics, 'sync_last_digest_result')).toBe(0);
   });
 
+  it('never posts again after a post whose response was lost, and stays failed', async () => {
+    const posted: string[] = [];
+    const linear = fakeLinear({
+      createComment: vi.fn().mockImplementation(async (_id: string, body: string) => {
+        posted.push(body); // Linear saved it, but the reply never arrived.
+        throw new Error('socket hang up');
+      }),
+    });
+    const todoist = fakeTodoist({
+      getCompletedTasksSince: vi
+        .fn()
+        .mockResolvedValue([
+          { content: 'Done thing', completedAt: '2026-08-09T00:00:00.000Z', sectionId: null },
+        ]),
+    });
+    const metrics = createMetrics();
+    const progress = newDigestProgress();
+
+    for (let run = 0; run < 2; run++) {
+      expect(await runDigestJob({ linear, todoist, metrics }, progress)).toBe(
+        'failed-unsafe-to-rerun',
+      );
+    }
+    expect(posted).toHaveLength(1);
+    expect(await gaugeValue(metrics, 'sync_last_digest_result')).toBe(0);
+    expect(await gaugeValue(metrics, 'sync_last_digest_run_timestamp_seconds')).toBeUndefined();
+  });
+
+  it('a retry digests only the issue that failed, not the ones already done', async () => {
+    const secondIssue = issue({
+      id: 'issue-2',
+      identifier: 'ENG-2',
+      url: 'https://linear.app/acme/issue/ENG-2',
+    });
+    const secondProject = project({
+      id: 'proj-2',
+      url: 'https://todoist.com/showProject?id=proj-2',
+      description: 'Linked Linear issue: https://linear.app/acme/issue/ENG-2',
+    });
+    const linear = fakeLinear({
+      getStartedIssues: vi.fn().mockResolvedValue([issue(), secondIssue]),
+      getMarkerAttachments: vi
+        .fn()
+        .mockImplementation(async (issueId: string) => [
+          attachment(issueId === 'issue-2' ? { id: 'att-2', url: secondProject.url } : {}),
+        ]),
+    });
+    let secondProjectDown = true;
+    const todoist = fakeTodoist({
+      getMarkedProjects: vi.fn().mockResolvedValue([project(), secondProject]),
+      getCompletedTasksSince: vi.fn().mockImplementation(async (projectId: string) => {
+        if (projectId === 'proj-2' && secondProjectDown) {
+          throw new Error('todoist down');
+        }
+        return [
+          { content: 'Done thing', completedAt: '2026-08-09T00:00:00.000Z', sectionId: null },
+        ];
+      }),
+    });
+    const metrics = createMetrics();
+    const progress = newDigestProgress();
+
+    expect(await runDigestJob({ linear, todoist, metrics }, progress)).toBe('failed');
+    secondProjectDown = false;
+    expect(await runDigestJob({ linear, todoist, metrics }, progress)).toBe('success');
+
+    const commentedOn = vi.mocked(linear.createComment).mock.calls.map(([id]) => id);
+    expect(commentedOn).toEqual(['issue-1', 'issue-2']);
+    expect(await gaugeValue(metrics, 'sync_last_digest_result')).toBe(1);
+  });
+
   it('continues to the next mapping and marks the run failed when one mapping errors', async () => {
     const secondIssue = issue({
       id: 'issue-2',
@@ -276,7 +347,7 @@ describe('runDigestJob', () => {
     });
     const metrics = createMetrics();
 
-    expect(await runDigestJob({ linear, todoist, metrics })).toBe('failed');
+    expect(await runDigestJob({ linear, todoist, metrics })).toBe('failed-unsafe-to-rerun');
 
     expect(linear.createComment).toHaveBeenCalledTimes(2);
     expect(await gaugeValue(metrics, 'sync_last_digest_result')).toBe(0);

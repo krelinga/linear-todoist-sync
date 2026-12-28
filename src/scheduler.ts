@@ -1,7 +1,12 @@
 import { Lock } from './lock.js';
 import { runPollCycle, type PollTrigger } from './reconcile/poll.js';
 import type { PlanConfig } from './reconcile/plan.js';
-import { runDigestJob, type DigestOutcome } from './digest/digest.js';
+import {
+  newDigestProgress,
+  runDigestJob,
+  type DigestOutcome,
+  type DigestProgress,
+} from './digest/digest.js';
 import { errorFields } from './errors.js';
 import { logger } from './logger.js';
 import type { LinearPort } from './clients/linear.js';
@@ -56,7 +61,7 @@ export function startScheduler(deps: SchedulerDeps): Scheduler {
   let lastDigestLocalDate: string | null = null;
   // Held as a time rather than derived from the date, so a digest scheduled late in the evening
   // can still be retried after midnight.
-  let digestRetry: { atMs: number; retry: number } | null = null;
+  let digestRetry: { atMs: number; retry: number; progress: DigestProgress } | null = null;
   let pollTimer: NodeJS.Timeout | null = null;
 
   const armPollTimer = (): void => {
@@ -88,7 +93,12 @@ export function startScheduler(deps: SchedulerDeps): Scheduler {
       });
   };
 
-  const scheduleDigestRetry = (outcome: DigestOutcome, date: string, retry: number): void => {
+  const scheduleDigestRetry = (
+    outcome: DigestOutcome,
+    date: string,
+    retry: number,
+    progress: DigestProgress,
+  ): void => {
     // The date check covers a run that finished after the next day's digest had already been
     // queued behind it: that one supersedes any retry of this one.
     if (outcome === 'success' || date !== lastDigestLocalDate) {
@@ -96,14 +106,14 @@ export function startScheduler(deps: SchedulerDeps): Scheduler {
     }
     const fields = { digestLocalDate: date, retriesUsed: retry, maxRetries: DIGEST_MAX_RETRIES };
     if (outcome === 'failed-unsafe-to-rerun') {
-      logger.warn('Digest will not be retried today: a rerun would repeat a comment', fields);
+      logger.warn('Digest will not be retried today: a rerun could repeat a comment', fields);
       return;
     }
     if (retry >= DIGEST_MAX_RETRIES) {
       logger.error('Digest retries exhausted; next attempt is the next scheduled digest', fields);
       return;
     }
-    digestRetry = { atMs: Date.now() + DIGEST_RETRY_INTERVAL_MS, retry: retry + 1 };
+    digestRetry = { atMs: Date.now() + DIGEST_RETRY_INTERVAL_MS, retry: retry + 1, progress };
     logger.warn('Digest failed; will retry', {
       ...fields,
       retryInSeconds: DIGEST_RETRY_INTERVAL_MS / 1000,
@@ -114,23 +124,26 @@ export function startScheduler(deps: SchedulerDeps): Scheduler {
     const { date, time } = currentLocalDateTime(deps.config.digestTimezone);
     if (date !== lastDigestLocalDate && time >= deps.config.digestTime) {
       lastDigestLocalDate = date;
-      runDigest(date, 0);
+      runDigest(date, 0, newDigestProgress());
     } else if (
       lastDigestLocalDate !== null &&
       digestRetry !== null &&
       Date.now() >= digestRetry.atMs
     ) {
-      runDigest(lastDigestLocalDate, digestRetry.retry);
+      runDigest(lastDigestLocalDate, digestRetry.retry, digestRetry.progress);
     }
   };
 
-  const runDigest = (date: string, retry: number): void => {
+  const runDigest = (date: string, retry: number, progress: DigestProgress): void => {
     digestRetry = null;
     lock
       .run(() =>
-        runDigestJob({ linear: deps.linear, todoist: deps.todoist, metrics: deps.metrics }),
+        runDigestJob(
+          { linear: deps.linear, todoist: deps.todoist, metrics: deps.metrics },
+          progress,
+        ),
       )
-      .then((outcome) => scheduleDigestRetry(outcome, date, retry))
+      .then((outcome) => scheduleDigestRetry(outcome, date, retry, progress))
       .catch((err: unknown) => {
         logger.error('Unhandled digest job error', {
           digestLocalDate: date,

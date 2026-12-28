@@ -261,9 +261,12 @@ This job only ever sees issues that are still `started`, so the completions betw
 
 Because the watermark is read from Linear rather than a local table, a missed run (container down overnight) just picks up a bigger batch the next time it reads a stale `lastDigestAt` — nothing is silently dropped within the retention window, and there's no separate recovery behavior to reason about.
 
-**A failed run is retried every 10 minutes, up to 12 times (about two hours).** The per-request backoff (§4.3) gives up after roughly 15 seconds, and discovery is all-or-nothing, so a brief Linear 503 at digest time used to abandon the entire digest until the next day and leave its alert firing throughout. Retrying the whole job also covers failures the per-request policy does not, such as a dropped connection. Issues already reported are not repeated, because their watermarks have advanced. The retry state is in memory only; a restart after the digest time runs the digest immediately anyway.
+**A failed run is retried every 10 minutes, up to 12 times (about two hours).** The per-request backoff (§4.3) gives up after roughly 15 seconds, and discovery is all-or-nothing, so a brief Linear 503 at digest time used to abandon the entire digest until the next day and leave its alert firing throughout. Retrying the whole job also covers failures the per-request policy does not, such as a dropped connection. The retry state is in memory only; a restart after the digest time runs the digest immediately anyway.
 
-The exception is a run that **posted a comment but could not advance its watermark**. Rerunning would post the same comment again, up to 12 times, so that run is not retried and the next day's digest picks things up. This deliberately also delays any other issue that failed in the same run: a late digest is cheaper than a repeated one.
+A retry skips two kinds of issue, tracked in memory for that day's digest only:
+
+- **Issues already digested.** Without this, one permanently failing project would make every healthy issue get a separate small comment each time a task was completed during the two hours.
+- **Issues where posting a comment was attempted but the digest did not finish**, either because the post failed or because the watermark was not advanced. A lost response or a `504` does not say whether Linear saved the comment, so posting again could repeat it on every retry. These wait for the next day's digest, and the run stays marked failed until then even if everything else succeeds.
 
 `sync_last_digest_result` is `0` between a failed run and a successful retry. An alert on it that should ignore failures the service recovers from by itself needs a `for:` longer than the two-hour retry window.
 
