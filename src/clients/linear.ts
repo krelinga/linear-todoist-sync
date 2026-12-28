@@ -1,6 +1,6 @@
 import { extractHttpStatus, httpRetryClassifier, withRetry } from '../retry.js';
 import { isMarkerAttachment } from '../naming.js';
-import { ContextualError, withContext, type ErrorContext } from '../errors.js';
+import { ContextualError, errorFields, withContext, type ErrorContext } from '../errors.js';
 import { logger } from '../logger.js';
 import type { Metrics } from '../metrics.js';
 import type {
@@ -130,7 +130,21 @@ export class LinearClient implements LinearPort {
   ): Promise<T> {
     const stopTimer = this.metrics?.apiRequestDurationSeconds.startTimer({ service: 'linear' });
     try {
-      const result = await withRetry(fn, { classify: httpRetryClassifier });
+      const result = await withRetry(fn, {
+        classify: httpRetryClassifier,
+        // Without this a failure that exhausted its retries logs exactly like one never retried.
+        onRetry: ({ error, attempt, maxAttempts, waitMs }) =>
+          logger.warn('Linear API request failed; retrying', {
+            system: 'linear',
+            operation,
+            ...context,
+            httpStatus: extractHttpStatus(error),
+            attempt,
+            maxAttempts,
+            waitMs: Math.round(waitMs),
+            ...errorFields(error),
+          }),
+      });
       this.metrics?.apiRequestsTotal.inc({ service: 'linear', result: 'success' });
       return result;
     } catch (err) {

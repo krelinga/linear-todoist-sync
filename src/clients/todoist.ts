@@ -1,7 +1,7 @@
 import { extractHttpStatus, httpRetryClassifier, withRetry } from '../retry.js';
 import { LINKED_ISSUE_MARKER_PREFIX } from '../naming.js';
 import type { ColorKey } from '../colors.js';
-import { ContextualError, type ErrorContext } from '../errors.js';
+import { ContextualError, errorFields, type ErrorContext } from '../errors.js';
 import { logger } from '../logger.js';
 import type { Metrics } from '../metrics.js';
 import type {
@@ -159,7 +159,21 @@ export class TodoistClient implements TodoistPort {
   ): Promise<T> {
     const stopTimer = this.metrics?.apiRequestDurationSeconds.startTimer({ service: 'todoist' });
     try {
-      const result = await withRetry(fn, { classify: httpRetryClassifier });
+      const result = await withRetry(fn, {
+        classify: httpRetryClassifier,
+        // Without this a failure that exhausted its retries logs exactly like one never retried.
+        onRetry: ({ error, attempt, maxAttempts, waitMs }) =>
+          logger.warn('Todoist API request failed; retrying', {
+            system: 'todoist',
+            operation,
+            ...context,
+            httpStatus: extractHttpStatus(error),
+            attempt,
+            maxAttempts,
+            waitMs: Math.round(waitMs),
+            ...errorFields(error),
+          }),
+      });
       this.metrics?.apiRequestsTotal.inc({ service: 'todoist', result: 'success' });
       return result;
     } catch (err) {

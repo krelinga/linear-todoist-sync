@@ -94,7 +94,7 @@ describe('runDigestJob', () => {
     });
     const metrics = createMetrics();
 
-    await runDigestJob({ linear, todoist, metrics });
+    expect(await runDigestJob({ linear, todoist, metrics })).toBe('success');
 
     expect(linear.createComment).toHaveBeenCalledWith(
       'issue-1',
@@ -215,12 +215,30 @@ describe('runDigestJob', () => {
     const todoist = fakeTodoist();
     const metrics = createMetrics();
 
-    await runDigestJob({ linear, todoist, metrics });
+    expect(await runDigestJob({ linear, todoist, metrics })).toBe('failed');
 
     expect(await gaugeValue(metrics, 'sync_last_digest_result')).toBe(0);
     // Not 0 - the timestamp gauge reports no sample until a run actually completes, so that
     // `time() - gauge` is never the whole Unix epoch (see metrics.ts).
     expect(await gaugeValue(metrics, 'sync_last_digest_run_timestamp_seconds')).toBeUndefined();
+  });
+
+  it('reports a rerun as unsafe when a comment was posted but its watermark was not advanced', async () => {
+    const linear = fakeLinear({
+      updateAttachment: vi.fn().mockRejectedValue(new Error('linear down')),
+    });
+    const todoist = fakeTodoist({
+      getCompletedTasksSince: vi
+        .fn()
+        .mockResolvedValue([
+          { content: 'Done thing', completedAt: '2026-08-09T00:00:00.000Z', sectionId: null },
+        ]),
+    });
+    const metrics = createMetrics();
+
+    expect(await runDigestJob({ linear, todoist, metrics })).toBe('failed-unsafe-to-rerun');
+    expect(linear.createComment).toHaveBeenCalledTimes(1);
+    expect(await gaugeValue(metrics, 'sync_last_digest_result')).toBe(0);
   });
 
   it('continues to the next mapping and marks the run failed when one mapping errors', async () => {
@@ -258,7 +276,7 @@ describe('runDigestJob', () => {
     });
     const metrics = createMetrics();
 
-    await runDigestJob({ linear, todoist, metrics });
+    expect(await runDigestJob({ linear, todoist, metrics })).toBe('failed');
 
     expect(linear.createComment).toHaveBeenCalledTimes(2);
     expect(await gaugeValue(metrics, 'sync_last_digest_result')).toBe(0);

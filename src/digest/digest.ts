@@ -2,7 +2,7 @@ import { defaultDigestSince } from './window.js';
 import { discover } from '../reconcile/discover.js';
 import { formatDigestComment } from './format.js';
 import { buildAttachmentMetadata, getLastDigestAt } from '../naming.js';
-import { errorFields } from '../errors.js';
+import { ContextualError, errorFields } from '../errors.js';
 import { logger } from '../logger.js';
 import type { LinearPort } from '../clients/linear.js';
 import type { TodoistPort } from '../clients/todoist.js';
@@ -16,14 +16,26 @@ export type DigestDeps = {
 };
 
 /**
+ * How a run ended, for the scheduler to decide whether to try again today (§7).
+ *
+ * `failed-unsafe-to-rerun` means a comment was posted but its watermark could not be advanced,
+ * so running again would post the same completions a second time.
+ */
+export type DigestOutcome = 'success' | 'failed' | 'failed-unsafe-to-rerun';
+
+/** The comment is already on the issue, but nothing records that it was posted. */
+class WatermarkNotAdvancedError extends ContextualError {}
+
+/**
  * The daily digest job (§7): for each active mapping, report Todoist tasks completed since the
  * last run as a Linear comment, then advance the watermark. Shares its discovery pass with the
  * poll cycle's logic (an "active mapping" is exactly what discover.ts already knows how to find)
  * but runs on its own schedule - the scheduler (a later commit) is responsible for making sure
  * this never overlaps a poll cycle, since both write to the same Linear attachment (§5.3).
  */
-export async function runDigestJob(deps: DigestDeps): Promise<void> {
+export async function runDigestJob(deps: DigestDeps): Promise<DigestOutcome> {
   let success = true;
+  let safeToRerun = true;
   try {
     const snapshot = await discover(deps.linear, deps.todoist);
     const activeMappings = snapshot.mappings.filter(
@@ -34,6 +46,9 @@ export async function runDigestJob(deps: DigestDeps): Promise<void> {
         await runDigestForMapping(mapping, deps);
       } catch (err) {
         success = false;
+        if (err instanceof WatermarkNotAdvancedError) {
+          safeToRerun = false;
+        }
         logger.error('Failed to run digest for mapping', {
           issue: mapping.issue.identifier,
           issueId: mapping.issue.id,
@@ -55,6 +70,10 @@ export async function runDigestJob(deps: DigestDeps): Promise<void> {
       deps.metrics.lastDigestRunTimestampSeconds.set(Date.now() / 1000);
     }
   }
+  if (success) {
+    return 'success';
+  }
+  return safeToRerun ? 'failed' : 'failed-unsafe-to-rerun';
 }
 
 async function runDigestForMapping(mapping: IssueMapping, deps: DigestDeps): Promise<void> {
@@ -75,10 +94,18 @@ async function runDigestForMapping(mapping: IssueMapping, deps: DigestDeps): Pro
   const body = formatDigestComment(completedTasks, sections);
   await deps.linear.createComment(issue.id, body);
 
-  await deps.linear.updateAttachment(attachment.id, {
-    title: attachment.title,
-    ...(attachment.subtitle !== null ? { subtitle: attachment.subtitle } : {}),
-    metadata: buildAttachmentMetadata(new Date().toISOString()),
-  });
+  try {
+    await deps.linear.updateAttachment(attachment.id, {
+      title: attachment.title,
+      ...(attachment.subtitle !== null ? { subtitle: attachment.subtitle } : {}),
+      metadata: buildAttachmentMetadata(new Date().toISOString()),
+    });
+  } catch (err) {
+    throw new WatermarkNotAdvancedError(
+      'Posted a digest comment but failed to advance its watermark',
+      { attachmentId: attachment.id },
+      err,
+    );
+  }
   deps.metrics.digestCommentsPostedTotal.inc();
 }

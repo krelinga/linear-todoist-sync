@@ -66,6 +66,24 @@ describe('withRetry', () => {
     expect(sleep).not.toHaveBeenCalled();
   });
 
+  it('reports each retry before waiting, but not the final failure', async () => {
+    const onRetry = vi.fn();
+    const error = httpError(503);
+    await expect(
+      withRetry(vi.fn().mockRejectedValue(error), {
+        classify: httpRetryClassifier,
+        maxAttempts: 3,
+        sleep: vi.fn().mockResolvedValue(undefined),
+        random: () => 0,
+        onRetry,
+      }),
+    ).rejects.toBe(error);
+    expect(onRetry.mock.calls).toEqual([
+      [{ error, attempt: 1, maxAttempts: 3, waitMs: 500 }],
+      [{ error, attempt: 2, maxAttempts: 3, waitMs: 1000 }],
+    ]);
+  });
+
   it('honors Retry-After verbatim instead of the computed backoff', async () => {
     const sleep = vi.fn().mockResolvedValue(undefined);
     const fn = vi.fn().mockRejectedValueOnce(httpError(429, '17')).mockResolvedValue('ok');
