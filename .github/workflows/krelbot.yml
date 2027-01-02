@@ -1,13 +1,13 @@
-# Requesting krelbot as a reviewer starts a review. See https://github.com/krelinga/krelbot.
+# Assigning krelbot starts a review. See https://github.com/krelinga/krelbot.
 name: Krelbot review
 on:
   pull_request:
-    types: [review_requested]
+    types: [assigned]
 jobs:
   review:
-    if: github.event.requested_reviewer.login == 'krelbot'
+    if: github.event.assignee.login == 'krelbot'
     permissions:
       contents: read
       pull-requests: read
-      id-token: write
-    uses: krelinga/krelbot/.github/workflows/review.yml@v1
+      actions: read
+    uses: krelinga/krelbot/.github/workflows/review.yml@v2
